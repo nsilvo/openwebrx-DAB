@@ -7,10 +7,81 @@ from pycsdr.modules import Downmix, Buffer, Shift, Writer
 from pycsdr.types import Format
 from typing import Optional
 from random import random
+from scipy.signal import resample_poly
+import struct
+from math import gcd
 
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+class DynamicAudioResampler(PickleModule):
+    def __init__(self, target_rate: int = 48000):
+        self.target_rate = target_rate
+        self.input_rate = None
+        self.up = None
+        self.down = None
+        self.first_chunk = True
+        super().__init__()
+    
+    def process(self, data):
+        if data is None or len(data) == 0:
+            return data
+        
+        # Parse WAV header on first chunk
+        if self.first_chunk:
+            data = self._extract_rate_from_wav_header(data)
+            self.first_chunk = False
+        
+        # If rate matches target, pass through
+        if self.input_rate == self.target_rate:
+            return data
+        
+        # Resample
+        resampled = resample_poly(data, self.up, self.down)
+        return resampled.astype(data.dtype)
+    
+    def _extract_rate_from_wav_header(self, data):
+        """Parse WAV RIFF header to extract sample rate."""
+        try:
+            # Convert to bytes if needed
+            if isinstance(data, memoryview):
+                data = bytes(data)
+            
+            # Check for RIFF header
+            if data[:4] != b'RIFF':
+                logger.warning("Data doesn't start with RIFF header")
+                return data
+            
+            # Find 'fmt ' chunk (typically at offset 12)
+            fmt_pos = data.find(b'fmt ')
+            if fmt_pos == -1:
+                logger.warning("No fmt chunk found in WAV header")
+                return data
+            
+            # Sample rate is at offset +8 from 'fmt ' (32-bit little endian)
+            rate_offset = fmt_pos + 8
+            if len(data) < rate_offset + 4:
+                logger.warning("Incomplete WAV header")
+                return data
+            
+            self.input_rate = struct.unpack('<I', data[rate_offset:rate_offset+4])[0]
+            g = gcd(self.input_rate, self.target_rate)
+            self.up = self.target_rate // g
+            self.down = self.input_rate // g
+            logger.info(f"WAV detected: {self.input_rate} Hz → {self.target_rate} Hz")
+            
+            # Find 'data' chunk and return only audio data (strip header)
+            data_pos = data.find(b'data')
+            if data_pos != -1:
+                audio_start = data_pos + 8  # Skip 'data' and size field
+                return data[audio_start:]
+            
+            return data
+        except Exception as e:
+            logger.error(f"Error parsing WAV header: {e}")
+            return data
 
 
 class MetaProcessor(PickleModule):
@@ -73,11 +144,13 @@ class Dablin(BaseDemodulatorChain, FixedIfSampleRateChain, FixedAudioRateChain, 
         self.processor.setWriter(Buffer(Format.CHAR))
 
         self.dablin = DablinModule()
+        self.resampler = DynamicAudioResampler(target_rate=self.outputRate)
 
         workers = [
             shift,
             self.decoder,
             self.dablin,
+            self.resampler,
             Downmix(Format.FLOAT),
         ]
         super().__init__(workers)
